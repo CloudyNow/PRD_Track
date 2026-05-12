@@ -111,10 +111,10 @@ class DefaultMCPClient:
         }
 
     def fetch(self, yuque_url: str) -> FetchResult:
-        """通过 doc-mcp 拉取语雀文档。
+        """通过长驻 doc-mcp server 进程拉取语雀文档（Kiro 同款方式）。
 
-        每次调用启动一个独立的 doc-mcp 子进程，一次性完成 initialize + tool call，
-        然后立即关闭进程。避免长驻进程的状态混乱问题。
+        维护一个长驻的 doc-mcp 子进程，复用 TCP 连接，提高稳定性和速度。
+        后台线程持续读取 stdout 并放入队列，主线程发送请求后从队列取响应。
 
         参数:
             yuque_url: 语雀文档 URL
@@ -149,7 +149,9 @@ class DefaultMCPClient:
                 extra={"task_id": "-"}
             )
             try:
-                result = self._do_fetch_once(parts)
+                # 确保长驻进程在运行
+                self._ensure_persistent_process()
+                result = self._send_and_receive(parts)
                 logger.info("doc-mcp 拉取成功: %s", parts["id"], extra={"task_id": "-"})
                 return result
             except UnsupportedDocTypeError:
@@ -161,29 +163,69 @@ class DefaultMCPClient:
                     attempt + 1, max_retries, str(e)[:200],
                     extra={"task_id": "-"}
                 )
+                # 进程可能挂了，kill 后下次重试会重新启动
+                self._kill_persistent_process()
                 if attempt < max_retries - 1:
-                    time.sleep(3)  # 固定间隔 3 秒
+                    time.sleep(3)
 
         # 抛出最终异常
         if isinstance(last_error, FetchTimeoutError):
             raise last_error
         raise FetchError(f"doc-mcp 拉取失败（已重试 {max_retries} 次）: {str(last_error)[:200]}")
 
-    def _do_fetch_once(self, parts: dict) -> FetchResult:
-        """一次独立的 MCP 拉取：启动进程 → initialize → tool call → 关闭进程。"""
+    def _ensure_persistent_process(self):
+        """确保长驻 doc-mcp 进程已启动并完成初始化。"""
         import json
         import os
         import subprocess
         import threading
         import queue
+        import time
 
-        # 准备环境变量
+        # 如果进程已在运行，直接返回
+        if hasattr(self, '_proc') and self._proc and self._proc.poll() is None:
+            return
+
         env = os.environ.copy()
         env["YUQUE_TOKEN"] = self._yuque_token
         env["ACCESS_KEY"] = self._access_key or ""
         env["NODE_TLS_REJECT_UNAUTHORIZED"] = "0"
 
-        # 构造请求
+        mcp_cmd = self._mcp_command or [
+            "npx", "-y",
+            "--registry=http://nodepackages.hellobike.cn:4873/",
+            "@hb/doc-mcp-server@latest", "--stdio"
+        ]
+
+        self._proc = subprocess.Popen(
+            mcp_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+
+        # 创建响应队列和后台读取线程
+        self._response_queue = queue.Queue()
+
+        def _reader():
+            """后台线程：持续读取 stdout，把 JSON 行放入队列。"""
+            while True:
+                try:
+                    line = self._proc.stdout.readline()
+                    if not line:
+                        break  # 进程退出
+                    line = line.strip()
+                    if line.startswith("{"):
+                        self._response_queue.put(line)
+                except Exception:
+                    break
+
+        self._reader_thread = threading.Thread(target=_reader, daemon=True)
+        self._reader_thread.start()
+
+        # 发送 initialize 请求
         init_req = json.dumps({
             "jsonrpc": "2.0", "id": 0,
             "method": "initialize",
@@ -192,16 +234,47 @@ class DefaultMCPClient:
                 "capabilities": {},
                 "clientInfo": {"name": "prd-agent", "version": "1.0.0"}
             }
-        })
-        initialized_notif = json.dumps({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        })
+        }) + "\n"
+        self._proc.stdin.write(init_req)
+        self._proc.stdin.flush()
+
+        # 等待 initialize 响应（最多 20 秒）
+        start = time.time()
+        while time.time() - start < 20:
+            try:
+                line = self._response_queue.get(timeout=1)
+                resp = json.loads(line)
+                if resp.get("id") == 0:
+                    # 初始化成功，发送 initialized 通知
+                    notif = json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+                    self._proc.stdin.write(notif)
+                    self._proc.stdin.flush()
+                    return
+            except queue.Empty:
+                if self._proc.poll() is not None:
+                    raise FetchError("doc-mcp 进程启动后退出")
+            except json.JSONDecodeError:
+                continue
+
+        raise FetchError("doc-mcp 初始化超时（20s）")
+
+    def _send_and_receive(self, parts: dict) -> FetchResult:
+        """向长驻进程发送 tool call 请求并等待响应。"""
+        import json
+        import queue
+
+        if not hasattr(self, '_req_counter'):
+            self._req_counter = 100
+        self._req_counter += 1
+        req_id = self._req_counter
+
+        tool_name = self._tool_name if hasattr(self, '_tool_name') else "yuque_get_doc"
+
         tool_req = json.dumps({
-            "jsonrpc": "2.0", "id": 1,
+            "jsonrpc": "2.0", "id": req_id,
             "method": "tools/call",
             "params": {
-                "name": self._tool_name,
+                "name": tool_name,
                 "arguments": {
                     "group_login": parts["group_login"],
                     "book_slug": parts["book_slug"],
@@ -209,100 +282,47 @@ class DefaultMCPClient:
                     "include_images": True,
                 }
             }
-        })
+        }) + "\n"
 
-        # 使用 subprocess.run 一次性执行（最简单可靠的方式）
-        stdin_data = init_req + "\n" + initialized_notif + "\n" + tool_req + "\n"
+        # 清空队列中的旧响应
+        while not self._response_queue.empty():
+            try:
+                self._response_queue.get_nowait()
+            except queue.Empty:
+                break
 
-        mcp_cmd = self._mcp_command or [
-            "npx", "-y",
-            "--registry=http://nodepackages.hellobike.cn:4873/",
-            "@hb/doc-mcp-server@latest", "--stdio"
-        ]
+        # 发送请求
+        if self._proc.poll() is not None:
+            raise FetchError("doc-mcp 进程已退出")
+        self._proc.stdin.write(tool_req)
+        self._proc.stdin.flush()
 
-        proc = None
-        try:
-            # subprocess.run 会自动：写入 stdin → 关闭 stdin → 等待进程退出 → 返回输出
-            result = subprocess.run(
-                mcp_cmd,
-                input=stdin_data,
-                capture_output=True,
-                text=True,
-                timeout=self._timeout_sec,
-                env=env,
-            )
-            stdout = result.stdout
-            stderr = result.stderr
+        # 等待匹配的响应（最多 timeout 秒）
+        import time
+        start = time.time()
+        while time.time() - start < self._timeout_sec:
+            try:
+                line = self._response_queue.get(timeout=2)
+                resp = json.loads(line)
+                if resp.get("id") == req_id:
+                    return self._handle_tool_response(resp, parts)
+            except queue.Empty:
+                if self._proc.poll() is not None:
+                    raise FetchError("doc-mcp 进程在等待响应时退出")
+            except json.JSONDecodeError:
+                continue
 
-            # 解析所有 JSON-RPC 响应
-            # doc-mcp 可能在 stdout 中混入调试日志，需要从中提取 JSON 对象
-            tool_response = None
-            all_output = stdout or ""
+        raise FetchTimeoutError(f"doc-mcp 响应超时（{self._timeout_sec}s）")
 
-            # 方法1：按行查找 JSON
-            for line in all_output.split("\n"):
-                line = line.strip()
-                if not line or not line.startswith("{"):
-                    continue
-                try:
-                    resp = json.loads(line)
-                    if resp.get("id") == 1:
-                        tool_response = resp
-                        break
-                except json.JSONDecodeError:
-                    continue
-
-            # 方法2：如果按行没找到，尝试用正则从整个输出中提取 JSON 对象
-            if tool_response is None:
-                import re
-                json_pattern = re.findall(r'\{[^{}]*"jsonrpc"[^{}]*"id"\s*:\s*1[^{}]*\}', all_output)
-                for candidate in json_pattern:
-                    try:
-                        resp = json.loads(candidate)
-                        if resp.get("id") == 1:
-                            tool_response = resp
-                            break
-                    except json.JSONDecodeError:
-                        continue
-
-            # 方法3：查找嵌套 JSON（result 里有 content）
-            if tool_response is None:
-                # 尝试找包含 "result" 的完整 JSON
-                start_indices = [m.start() for m in re.finditer(r'\{"result"', all_output)]
-                for start in start_indices:
-                    # 尝试从这个位置解析 JSON
-                    depth = 0
-                    for i in range(start, len(all_output)):
-                        if all_output[i] == '{':
-                            depth += 1
-                        elif all_output[i] == '}':
-                            depth -= 1
-                            if depth == 0:
-                                try:
-                                    resp = json.loads(all_output[start:i+1])
-                                    if resp.get("id") == 1 or "result" in resp:
-                                        tool_response = resp
-                                        break
-                                except json.JSONDecodeError:
-                                    pass
-                                break
-                    if tool_response:
-                        break
-
-            if tool_response is None:
-                # 记录完整 stdout 用于调试
-                import logging
-                logging.getLogger(__name__).debug(
-                    "doc-mcp stdout 完整内容: %s", all_output[:500],
-                    extra={"task_id": "-"}
-                )
-                err_msg = (stderr or "")[:300].strip() or all_output[:300].strip()
-                raise FetchError(f"doc-mcp 未返回有效响应: {err_msg}")
-
-            return self._handle_tool_response(tool_response, parts)
-
-        except subprocess.TimeoutExpired:
-            raise FetchTimeoutError(f"doc-mcp 响应超时（{self._timeout_sec}s）")
+    def _kill_persistent_process(self):
+        """终止长驻进程。"""
+        if hasattr(self, '_proc') and self._proc:
+            try:
+                self._proc.kill()
+                self._proc.wait(timeout=5)
+            except Exception:
+                pass
+            self._proc = None
 
     def _handle_tool_response(self, resp: dict, parts: dict) -> FetchResult:
         """处理 doc-mcp 的 JSON-RPC tool call 响应。"""

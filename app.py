@@ -258,7 +258,50 @@ def page_home():
     store = init_state_store()
     scheduler = init_scheduler()
 
+    # 自定义样式（轻量美化）
+    st.markdown('''
+<style>
+    .stButton > button {
+        border-radius: 8px;
+        font-size: 13px;
+        padding: 4px 12px;
+        transition: all 0.2s;
+    }
+    .stButton > button:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+    }
+    hr { border-color: #f0f0f0 !important; }
+    [data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
+    }
+    [data-testid="stPopover"] {
+        border-radius: 12px;
+    }
+</style>
+''', unsafe_allow_html=True)
+
     # --- 全局状态栏 ---
+    # 自定义 CSS 美化界面
+    st.markdown('''
+<style>
+    .stButton > button {
+        border-radius: 8px;
+        font-size: 13px;
+        padding: 4px 12px;
+        transition: all 0.2s;
+    }
+    .stButton > button:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 2px 8px rgba(0,0,0,0.15);
+    }
+    hr { border-color: #f0f0f0 !important; }
+    [data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
+    }
+</style>
+''', unsafe_allow_html=True)
+
     st.title("📄 PRD 版本控制 Agent")
 
     # 顶部导航栏
@@ -319,6 +362,9 @@ def page_home():
 
         for task in tasks:
             _render_task_row(task, scheduler, store)
+
+    # 注意事项提示
+    st.caption("💡 如果多次拉取文档失败，请检查网络配置，MCP 工具会受到 VPN 影响。")
 
     # --- 页面自动刷新（每 30 秒） ---
     components.html(
@@ -447,17 +493,18 @@ def _render_task_row(task, scheduler, store):
                             st.toast("配置已保存")
                             st.rerun()
             with btn_cols[3]:
-                if st.button("删除", key=f"del_{task.id}"):
-                    scheduler.remove_job(task.id)
-                    # 删除对应的 Git 仓库文件夹
-                    import shutil
-                    cfg = init_config()
-                    repo_path = cfg.resolved_repos_dir / task.id
-                    if repo_path.exists():
-                        shutil.rmtree(repo_path, ignore_errors=True)
-                    store.delete_task(task.id)
-                    st.toast(f"已删除任务及仓库: {title}")
-                    st.rerun()
+                with st.popover("🗑️ 删除", use_container_width=True):
+                    st.warning(f"确定要删除追踪任务「{title}」吗？\n\n⚠️ 此操作将同时删除本地 Git 仓库，不可恢复！")
+                    if st.button("确认删除", key=f"confirm_del_{task.id}", type="primary"):
+                        scheduler.remove_job(task.id)
+                        import shutil
+                        cfg = init_config()
+                        repo_path = cfg.resolved_repos_dir / task.id
+                        if repo_path.exists():
+                            shutil.rmtree(repo_path, ignore_errors=True)
+                        store.delete_task(task.id)
+                        st.toast(f"已删除任务及仓库: {title}")
+                        st.rerun()
             with btn_cols[4]:
                 if st.button("查看历史", key=f"hist_{task.id}"):
                     st.query_params["view"] = "detail"
