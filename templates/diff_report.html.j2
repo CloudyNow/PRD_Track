@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>Diff - {{ document_title }} - {{ short_hash }}</title>
+  {% if resource_mode == "cdn" %}
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/diff2html/bundles/css/diff2html.min.css">
+  {% else %}
+    <style>{{ embedded_css | safe }}</style>
+  {% endif %}
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; margin: 0; padding: 20px; }
+    header { margin-bottom: 20px; padding-bottom: 10px; border-bottom: 1px solid #eee; }
+    header h1 { margin: 0 0 8px 0; font-size: 1.5em; }
+    header p { margin: 0; color: #666; font-size: 0.9em; }
+    code { background: #f5f5f5; padding: 2px 6px; border-radius: 3px; font-size: 0.85em; }
+    #diff-container { margin-top: 20px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>{{ document_title }}</h1>
+    <p>Commit: <code>{{ commit_hash }}</code> · {{ committed_at }}</p>
+  </header>
+  <div id="diff-container"></div>
+  <textarea id="diff-source" hidden>{{ unified_diff }}</textarea>
+
+  {% if resource_mode == "cdn" %}
+    <script src="https://cdn.jsdelivr.net/npm/diff2html/bundles/js/diff2html-ui.min.js"></script>
+  {% else %}
+    <script>{{ embedded_js | safe }}</script>
+  {% endif %}
+  <script>
+    document.addEventListener('DOMContentLoaded', function() {
+      var diffText = document.getElementById('diff-source').value;
+      if (typeof Diff2HtmlUI !== 'undefined') {
+        var targetElement = document.getElementById('diff-container');
+        var configuration = {
+          drawFileList: false,
+          outputFormat: 'side-by-side',
+          highlight: true,
+          matching: 'lines'
+        };
+        var diff2htmlUi = new Diff2HtmlUI(targetElement, diffText, configuration);
+        diff2htmlUi.draw();
+      } else {
+        document.getElementById('diff-container').innerHTML = '<pre>' + diffText + '</pre>';
+      }
+    });
+  </script>
+</body>
+</html>

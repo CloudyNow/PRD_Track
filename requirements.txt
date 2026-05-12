@@ -1,0 +1,30 @@
+# UI
+streamlit>=1.30
+
+# Scheduling
+APScheduler>=3.10
+
+# Git
+GitPython>=3.1
+
+# HTML → Markdown
+markdownify>=0.11
+beautifulsoup4>=4.12
+
+# Diff rendering
+Jinja2>=3.1
+
+# LLM (Qwen native SDK)
+dashscope>=1.20
+
+# Notifications
+requests>=2.31
+
+# Configuration
+pydantic>=2.5
+pydantic-settings>=2.1
+python-dotenv>=1.0
+
+# Testing
+pytest>=8.0
+hypothesis>=6.100
